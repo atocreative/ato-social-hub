@@ -6,6 +6,9 @@ import { PublicationService } from './PublicationService.ts';
 import { ScheduleService } from './ScheduleService.ts';
 import { TokenService, TokenRefreshJobSummary } from './TokenService.ts';
 
+const PUBLISH_TIMEOUT_MS = 4 * 60 * 1000;
+const CYCLE_WATCHDOG_MS = 10 * 60 * 1000;
+
 export type SchedulerExecutionMode = 'http' | 'worker' | 'disabled';
 
 export interface SchedulerCycleResult {
@@ -73,6 +76,7 @@ export class SchedulerWorker {
   private static activeTokenTimer: ReturnType<typeof setInterval> | null = null;
   private static transientRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private static isCycleInProgress = false;
+  private static cycleStartedMs = 0;
   private static isTokenMaintenanceInProgress = false;
   private static lastTokenMaintenanceMs = 0;
   private static lastTokenMaintenanceHadTransientError = false;
@@ -198,16 +202,39 @@ export class SchedulerWorker {
         lockedPost.scheduledAccountId || lockedPost.tenantId
       );
 
-      const pubRes = await PublicationService.publishPost({
-        post: lockedPost,
-        targetTenant,
-        caption: lockedPost.caption || '',
-        origin: 'SCHEDULER',
-        publicBaseUrl: options?.publicBaseUrl,
-        pollIntervalMs: options?.pollIntervalMs,
-        nowMs,
-        persistToPostgres: true,
-      });
+      let pubRes: Awaited<ReturnType<typeof PublicationService.publishPost>>;
+      try {
+        // Limite abaixo do lease (5 min): se travar, o ciclo segue e o lock expira e é recuperado.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        pubRes = await Promise.race([
+          PublicationService.publishPost({
+            post: lockedPost,
+            targetTenant,
+            caption: lockedPost.caption || '',
+            origin: 'SCHEDULER',
+            publicBaseUrl: options?.publicBaseUrl,
+            pollIntervalMs: options?.pollIntervalMs,
+            nowMs,
+            persistToPostgres: true,
+          }),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(
+              () => reject(new Error('Tempo limite excedido ao publicar (4 min).')),
+              PUBLISH_TIMEOUT_MS
+            );
+          }),
+        ]).finally(() => clearTimeout(timer));
+      } catch (err: any) {
+        // Exceção ou travamento: nunca deixa o ciclo parar nem o post preso em "Publicando...".
+        console.error(`[SchedulerWorker] Falha ao publicar ${postId}:`, err?.message || err);
+        failedCount++;
+        processedPosts.push({
+          postId,
+          status: 'PUBLICANDO',
+          error: String(err?.message || err),
+        });
+        continue;
+      }
 
       if (pubRes.ok) {
         publishedCount++;
@@ -313,9 +340,12 @@ export class SchedulerWorker {
 
     const executeSafeCycle = async () => {
       if (SchedulerWorker.isCycleInProgress) {
-        return;
+        // Watchdog: um ciclo preso por mais de 10 min não pode bloquear o agendador para sempre.
+        if (Date.now() - SchedulerWorker.cycleStartedMs < CYCLE_WATCHDOG_MS) return;
+        console.error('[SchedulerWorker] Ciclo anterior travado; liberando o agendador.');
       }
       SchedulerWorker.isCycleInProgress = true;
+      SchedulerWorker.cycleStartedMs = Date.now();
       try {
         await processor();
       } catch (err: any) {

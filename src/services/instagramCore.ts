@@ -214,8 +214,16 @@ export function setInstagramFetchOverride(fn: FetchLike | null) {
   customFetchOverride = fn;
 }
 
+export const INSTAGRAM_HTTP_TIMEOUT_MS = 60_000;
+
 export function getInstagramFetch(): FetchLike {
-  return customFetchOverride || globalThis.fetch.bind(globalThis);
+  if (customFetchOverride) return customFetchOverride;
+  // Sem timeout, uma chamada pendurada à Meta deixa o post em "Publicando..." e trava o agendador inteiro.
+  return (input, init) =>
+    globalThis.fetch(input, {
+      ...init,
+      signal: init?.signal ?? AbortSignal.timeout(INSTAGRAM_HTTP_TIMEOUT_MS),
+    });
 }
 
 function deriveEncryptionKey(secret: string): Buffer {

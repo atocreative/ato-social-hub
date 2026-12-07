@@ -120,7 +120,7 @@ export class PublicationService {
     const candidateFetchUrls = isSyntheticTestFile ? [] : [highResThumbUrl, directDownloadUrl];
     for (const fetchUrl of candidateFetchUrls) {
       try {
-        const resp = await fetch(fetchUrl, { redirect: 'follow' });
+        const resp = await fetch(fetchUrl, { redirect: 'follow', signal: AbortSignal.timeout(60_000) });
         const ct = resp.headers.get('content-type') || '';
         if (resp.ok && ct.startsWith('image/')) {
           const arrBuf = await resp.arrayBuffer();
