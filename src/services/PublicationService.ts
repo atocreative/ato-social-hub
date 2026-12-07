@@ -181,12 +181,10 @@ export class PublicationService {
       .toLowerCase();
     const accFolder = (account.driveFolderName || '').trim().toLowerCase();
 
-    if (
-      targetPost.companyId &&
-      account.companyId &&
-      targetPost.companyId !== account.companyId
-    ) {
-      return false;
+    // Mesma regra do server.ts (isTenantCompatibleWithPost): a empresa (id) é a fonte de verdade;
+    // nomes de pasta do Drive podem divergir entre post e conta.
+    if (targetPost.companyId && account.companyId) {
+      return targetPost.companyId === account.companyId;
     }
 
     if (

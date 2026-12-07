@@ -34,3 +34,18 @@ describe('conta arquivada (liberada_) → sucessora', () => {
     expect(r).toBeUndefined();
   });
 });
+
+describe('compatibilidade pela empresa (id)', () => {
+  it('mesma empresa com nomes de pasta diferentes é aceita pelo agendador', async () => {
+    const acc = { ...live, companyId: 'comp_ato', driveFolderName: 'ATO.vc' };
+    const r = await PublicationService.resolveAccountForPost(
+      post({ companyId: 'comp_ato', scheduledAccountId: 'ig_new', tenantId: 'ig_new' }), 'ig_new', undefined, [acc]);
+    expect(r?.id).toBe('ig_new');
+  });
+  it('empresa diferente continua bloqueada, mesmo com pasta igual', async () => {
+    const acc = { ...live, companyId: 'outra', driveFolderName: 'Ato' };
+    const r = await PublicationService.resolveAccountForPost(
+      post({ scheduledAccountId: 'ig_new', tenantId: 'ig_new' }), 'ig_new', undefined, [acc]);
+    expect(r).toBeUndefined();
+  });
+});
