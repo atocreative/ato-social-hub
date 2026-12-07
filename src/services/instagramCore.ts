@@ -1189,7 +1189,10 @@ export async function executeInstagramGraphPublish(params: {
     // 2. Resolve and validate token from the connected account (NEVER from global .env)
     const accessToken = resolveAccountAccessToken(tenant, secretKey);
     if (!accessToken || accessToken.startsWith(ENCRYPTION_PREFIX) || accessToken.length < 15) {
-      const msg = `Falha ao descriptografar o token de acesso da conta @${tenant.username}. A chave de criptografia interna pode ter divergido.`;
+      const hasStoredToken = Boolean(tenant.encryptedAccessToken || tenant.accessToken || tenant.access_token);
+      const msg = !hasStoredToken
+        ? `A conta @${tenant.username} não tem token de acesso salvo (conta desconectada ou arquivada). Reconecte o Instagram da empresa.`
+        : `Falha ao descriptografar o token de acesso da conta @${tenant.username}. A chave de criptografia interna pode ter divergido.`;
       return {
         ok: false,
         status: 'PERMANENT_ERROR',

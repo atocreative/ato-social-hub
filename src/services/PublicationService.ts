@@ -225,7 +225,11 @@ export class PublicationService {
     reqUser?: UserProfile,
     accountsListOverride?: TenantAccount[]
   ): Promise<TenantAccount | undefined> {
-    const accounts = accountsListOverride || (await listInstagramAccounts());
+    const allAccounts = accountsListOverride || (await listInstagramAccounts());
+    // Registros arquivados (instagram_user_id 'liberada_…', sem token) nunca publicam: o Instagram foi
+    // reconectado em outro registro e os posts antigos devem seguir para a conta viva da mesma empresa.
+    const isArchived = (t: TenantAccount) => String(t.instagramUserId || '').startsWith('liberada_');
+    const accounts = allAccounts.filter((t) => !isArchived(t));
 
     // 1. Se uma conta foi explicitamente selecionada, DEVE corresponder a ela e pertencer à mesma empresa
     if (requestedAccountId && requestedAccountId.trim()) {
@@ -264,13 +268,21 @@ export class PublicationService {
           t.id === targetPost.scheduledAccountId ||
           t.instagramUserId === targetPost.scheduledAccountId
       );
-      if (!bySched) {
+      const schedWasArchived = allAccounts.some(
+        (t) =>
+          (t.id === targetPost.scheduledAccountId || t.instagramUserId === targetPost.scheduledAccountId) &&
+          isArchived(t)
+      );
+      // Conta agendada arquivada: segue para a conta viva da empresa (passos 3 e 4).
+      if (!bySched && !schedWasArchived) {
         return undefined;
       }
-      if (!PublicationService.isAccountCompatibleWithPostCompany(bySched, targetPost)) {
-        return undefined;
+      if (bySched) {
+        if (!PublicationService.isAccountCompatibleWithPostCompany(bySched, targetPost)) {
+          return undefined;
+        }
+        return bySched;
       }
-      return bySched;
     }
 
     // 3. Conta vinculada diretamente ao tenantId do post
