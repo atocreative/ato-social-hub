@@ -1,4 +1,5 @@
 import {
+  failStuckPublishingPostInDb,
   getLastTokenRefreshRunFromDb,
   recordSchedulerRunInDb,
 } from '../db/repository.ts';
@@ -228,9 +229,14 @@ export class SchedulerWorker {
         // Exceção ou travamento: nunca deixa o ciclo parar nem o post preso em "Publicando...".
         console.error(`[SchedulerWorker] Falha ao publicar ${postId}:`, err?.message || err);
         failedCount++;
+        await failStuckPublishingPostInDb({
+          postId,
+          reason: `Erro interno ao publicar: ${String(err?.message || err)}`,
+          attemptNumber: (lockedPost.publishAttempts || 0) + 1,
+        }).catch(() => {});
         processedPosts.push({
           postId,
-          status: 'PUBLICANDO',
+          status: 'FALHA_PUBLICACAO',
           error: String(err?.message || err),
         });
         continue;

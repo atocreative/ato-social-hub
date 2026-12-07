@@ -3,6 +3,7 @@ import {
   getInstagramAccountByIdOrUser,
   getPostGroupByIdFromDb,
   getTokenEncryptionKey,
+  failStuckPublishingPostInDb,
   listInstagramAccounts,
   recordPublicationAttemptAndOutcomeInDb,
 } from '../db/repository.ts';
@@ -379,6 +380,15 @@ export class PublicationService {
         publishLock: null,
         items: targetPost.items.map((it) => ({ ...it, status: 'FALHA_PUBLICACAO' })),
       };
+
+      // Sem isto o post ficava preso em "Publicando..." e voltava ao ciclo do agendador em loop.
+      if (persistToPostgres) {
+        await failStuckPublishingPostInDb({
+          postId: targetPost.id,
+          reason: errMsg,
+          attemptNumber,
+        }).catch((e) => console.error('[PublicationService] Falha ao encerrar post sem conta:', e?.message || e));
+      }
 
       return {
         ok: false,

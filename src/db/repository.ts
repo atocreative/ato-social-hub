@@ -1981,6 +1981,53 @@ export async function recordPublicationAttemptAndOutcomeInDb(params: {
   return await getPostGroupByIdFromDb(params.postId);
 }
 
+/**
+ * Encerra um post preso em PUBLICANDO como falha, sem exigir conta do Instagram.
+ * Usado quando a publicação não chega a registrar tentativa (sem conta conectada, exceção, timeout),
+ * para o post nunca ficar em "Publicando..." nem voltar ao ciclo em loop. Só age se ainda estiver PUBLICANDO.
+ */
+export async function failStuckPublishingPostInDb(params: {
+  postId: string;
+  reason: string;
+  attemptNumber?: number;
+}): Promise<void> {
+  const reason = String(params.reason || 'Falha ao publicar.').slice(0, 1000);
+  await withTransaction(async (tx) => {
+    const upd = await tx.query(
+      `
+      UPDATE posts SET
+        status = 'FALHA_PUBLICACAO',
+        failure_reason = $2,
+        publish_attempts = COALESCE($3, publish_attempts),
+        last_attempt_at = NOW(),
+        next_retry_at = NULL,
+        publish_lock = NULL,
+        updated_at = NOW()
+      WHERE id = $1 AND status = 'PUBLICANDO'
+      `,
+      [params.postId, reason, params.attemptNumber ?? null]
+    );
+    if (!upd.rowCount) return;
+    await tx.query(
+      `
+      UPDATE schedules SET
+        status = 'FALHA_PUBLICACAO',
+        lock_instance_id = NULL, lock_acquired_at = NULL, lock_expires_at = NULL,
+        last_error = $2, updated_at = NOW()
+      WHERE post_id = $1
+      `,
+      [params.postId, reason]
+    );
+    await tx.query(
+      `
+      UPDATE media_assets SET status = 'FALHA_PUBLICACAO', updated_at = NOW()
+      WHERE drive_file_id IN (SELECT drive_file_id FROM post_media WHERE post_id = $1)
+      `,
+      [params.postId]
+    );
+  });
+}
+
 // ============================================================================
 // 7. MODULE: OPERATIONAL LOGS, ALERTS & SCHEDULER RUNS
 // ============================================================================
