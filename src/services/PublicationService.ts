@@ -231,6 +231,19 @@ export class PublicationService {
     // reconectado em outro registro e os posts antigos devem seguir para a conta viva da mesma empresa.
     const isArchived = (t: TenantAccount) => String(t.instagramUserId || '').startsWith('liberada_');
     const accounts = allAccounts.filter((t) => !isArchived(t));
+    // O registro arquivado guarda o ID/username originais do Instagram (com sufixo '_liberada_<tag>').
+    // A conta que o substituiu é o MESMO Instagram reconectado, então é a sucessora segura do registro.
+    const successorOf = (archived: TenantAccount): TenantAccount | undefined => {
+      const originalIgId = String(archived.instagramUserId || '').replace(/^liberada_[0-9a-f]+_/i, '');
+      const originalUser = String(archived.username || '').replace(/_liberada_[0-9a-f]+$/i, '').toLowerCase();
+      return accounts.find(
+        (t) =>
+          (originalIgId && (t.instagramUserId === originalIgId || t.id === originalIgId)) ||
+          (originalUser && t.username.replace(/^@/, '').toLowerCase() === originalUser)
+      );
+    };
+    const archivedMatching = (ref: string) =>
+      allAccounts.find((t) => isArchived(t) && (t.id === ref || t.instagramUserId === ref));
 
     // 1. Se uma conta foi explicitamente selecionada, DEVE corresponder a ela e pertencer à mesma empresa
     if (requestedAccountId && requestedAccountId.trim()) {
@@ -242,6 +255,9 @@ export class PublicationService {
           t.username.toLowerCase() === cleanReq
       );
       if (!byExplicit) {
+        const archivedRef = archivedMatching(requestedAccountId);
+        const successor = archivedRef ? successorOf(archivedRef) : undefined;
+        if (successor) return successor;
         return undefined;
       }
       if (!PublicationService.isAccountCompatibleWithPostCompany(byExplicit, targetPost)) {
@@ -274,7 +290,12 @@ export class PublicationService {
           (t.id === targetPost.scheduledAccountId || t.instagramUserId === targetPost.scheduledAccountId) &&
           isArchived(t)
       );
-      // Conta agendada arquivada: segue para a conta viva da empresa (passos 3 e 4).
+      // Conta agendada arquivada: usa a sucessora (mesmo Instagram reconectado) ou segue para a conta da empresa.
+      if (!bySched && schedWasArchived) {
+        const archivedRef = archivedMatching(targetPost.scheduledAccountId);
+        const successor = archivedRef ? successorOf(archivedRef) : undefined;
+        if (successor) return successor;
+      }
       if (!bySched && !schedWasArchived) {
         return undefined;
       }
@@ -288,6 +309,9 @@ export class PublicationService {
 
     // 3. Conta vinculada diretamente ao tenantId do post
     if (targetPost.tenantId) {
+      const archivedTenantRef = archivedMatching(targetPost.tenantId);
+      const tenantSuccessor = archivedTenantRef ? successorOf(archivedTenantRef) : undefined;
+      if (tenantSuccessor) return tenantSuccessor;
       const byTenant = accounts.find((t) => t.id === targetPost.tenantId);
       if (
         byTenant &&
