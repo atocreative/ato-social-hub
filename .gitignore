@@ -170,3 +170,8 @@ backups-db/
 # Dados locais e de operação (banco local, backups, cache de mídia, payloads): nunca versionar
 .data/
 comando.txt
+claude.md
+design.md
+start.md
+global-optional
+.claude
