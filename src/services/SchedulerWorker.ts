@@ -72,7 +72,11 @@ export function resolveTokenRefreshIntervalMs(): number {
  * SchedulerWorker — Orquestrador independente de hospedagem para processamento
  * de publicações agendadas e renovação preventiva diária de tokens no PostgreSQL.
  */
+const IDLE_RUN_HEARTBEAT_MS = 10 * 60 * 1000;
+
 export class SchedulerWorker {
+  private static lastIdleRunRecordedMs = 0;
+
   private static activeLoopTimer: ReturnType<typeof setInterval> | null = null;
   private static activeTokenTimer: ReturnType<typeof setInterval> | null = null;
   private static transientRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -262,15 +266,22 @@ export class SchedulerWorker {
     }
 
     const finishedAt = new Date().toISOString();
-    await recordSchedulerRunInDb({
-      runId: workerId,
-      startedAt: executedAt,
-      finishedAt,
-      processedCount: processedPosts.length,
-      publishedCount,
-      failedCount,
-      skippedCount: skippedLockedCount,
-    });
+    // Ciclos ociosos (nada processado) rodam a cada 20s: gravá-los todos gerava ~4,3 mil linhas/dia em
+    // operational_logs. Ciclos com atividade sempre são gravados; ociosos viram um batimento a cada 10 min.
+    const isIdleCycle =
+      processedPosts.length === 0 && publishedCount === 0 && failedCount === 0 && skippedLockedCount === 0;
+    if (!isIdleCycle || nowMs - SchedulerWorker.lastIdleRunRecordedMs >= IDLE_RUN_HEARTBEAT_MS) {
+      if (isIdleCycle) SchedulerWorker.lastIdleRunRecordedMs = nowMs;
+      await recordSchedulerRunInDb({
+        runId: workerId,
+        startedAt: executedAt,
+        finishedAt,
+        processedCount: processedPosts.length,
+        publishedCount,
+        failedCount,
+        skippedCount: skippedLockedCount,
+      });
+    }
 
     return {
       workerId,

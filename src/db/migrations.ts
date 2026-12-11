@@ -622,6 +622,15 @@ export const POSTGRES_MIGRATIONS: MigrationDefinition[] = [
       DROP TABLE IF EXISTS admin_audit_log;
       DROP TABLE IF EXISTS memberships
     `,
+  },  {
+    version: '012_operational_logs_indexes',
+    name: 'Índices de operational_logs para listagens por categoria/data (evita seq scan) e retenção',
+    sql: `
+      CREATE INDEX IF NOT EXISTS idx_operational_logs_category_created ON operational_logs(category, created_at DESC);
+    `,
+    down: `
+      DROP INDEX IF EXISTS idx_operational_logs_category_created
+    `,
   },
 ];
 

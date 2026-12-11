@@ -9,6 +9,10 @@ import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import sharp from 'sharp';
 import compression from 'compression';
+
+// libvips: sem estes limites o cache interno e o paralelismo do sharp inflam a RAM em contêiner pequeno.
+sharp.cache({ memory: 48, files: 0, items: 100 });
+sharp.concurrency(1);
 import { getStoredThumbnail, saveStoredThumbnail, listStoredFileIds } from './src/db/mediaThumbnails.ts';
 import { initialMockDriveItems, initialTenants } from './src/data/mockArts.ts';
 import {
@@ -122,6 +126,7 @@ import {
   resolveAdminAlertInDb,
   resolveAdminAlertsForTenantInDb,
   recordSchedulerRunInDb,
+  purgeOldOperationalLogs,
   listRecentSchedulerRunsFromDb,
   getLastTokenRefreshRunFromDb,
   getDatabaseTableCounts,
@@ -1136,7 +1141,7 @@ async function listDriveEmbeddedEntries(folderId: string): Promise<DriveEmbedded
   try {
     const resp = await fetch(
       `https://drive.google.com/embeddedfolderview?id=${encodeURIComponent(folderId)}#list`,
-      { redirect: 'follow' }
+      { redirect: 'follow', signal: AbortSignal.timeout(20_000) }
     );
     if (!resp.ok) return [];
     const html = await resp.text();
@@ -1384,6 +1389,7 @@ async function requestAppsScript(
           'Content-Type': 'application/json',
         },
         redirect: 'follow',
+        signal: AbortSignal.timeout(45_000),
         body: JSON.stringify({
           token: secretToken,
           acao: 'LISTAR_PASTAS_CLIENTES',
@@ -3774,6 +3780,7 @@ app.post('/api/admin/integrations/test/drive', requireAuth, requireAdmin, async 
         'Content-Type': 'application/json',
         Authorization: `Bearer ${WEBHOOK_SECRET_TOKEN}`,
       },
+      signal: AbortSignal.timeout(20_000),
       body: JSON.stringify({
         action: 'PING',
         timestamp: new Date().toISOString(),
@@ -4210,6 +4217,7 @@ app.post('/api/posts/upload', requireAuth, async (req: AuthenticatedRequest, res
           'Content-Type': 'application/json',
         },
         redirect: 'follow',
+        signal: AbortSignal.timeout(90_000),
         body: JSON.stringify(gasPayload),
       });
 
@@ -4649,6 +4657,7 @@ app.delete('/api/posts/:id', requireAuth, async (req: AuthenticatedRequest, res:
         await fetch(scriptUrl, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: AbortSignal.timeout(30_000),
           body: JSON.stringify({
             token: secretToken,
             acao: 'MOVER_LIXEIRA',
@@ -4815,10 +4824,30 @@ app.post('/api/posts/:id/unhide', requireAuth, async (req: AuthenticatedRequest,
 // ----------------------------------------------------
 
 // Cache em memória dos buffers de imagens baixadas do Google Drive para bypass da Meta Graph API
-const instagramMediaBufferCache = new Map<
-  string,
-  { buffer: Buffer; contentType: string; resolvedCdnUrl: string; updatedAt: number }
->();
+// Limitado por bytes (FIFO): antes crescia sem teto e estourava a RAM do container.
+const INSTAGRAM_MEDIA_CACHE_MAX_BYTES = 32 * 1024 * 1024;
+type InstagramMediaCacheEntry = { buffer: Buffer; contentType: string; resolvedCdnUrl: string; updatedAt: number };
+const instagramMediaBufferCacheMap = new Map<string, InstagramMediaCacheEntry>();
+let instagramMediaBufferCacheBytes = 0;
+const instagramMediaBufferCache = {
+  get: (key: string) => instagramMediaBufferCacheMap.get(key),
+  set: (key: string, value: InstagramMediaCacheEntry) => {
+    const prev = instagramMediaBufferCacheMap.get(key);
+    if (prev) {
+      instagramMediaBufferCacheBytes -= prev.buffer.length;
+      instagramMediaBufferCacheMap.delete(key);
+    }
+    instagramMediaBufferCacheMap.set(key, value);
+    instagramMediaBufferCacheBytes += value.buffer.length;
+    // Sempre mantém a entrada recém-inserida (a publicação em andamento depende dela).
+    while (instagramMediaBufferCacheBytes > INSTAGRAM_MEDIA_CACHE_MAX_BYTES && instagramMediaBufferCacheMap.size > 1) {
+      const oldestKey = instagramMediaBufferCacheMap.keys().next().value as string;
+      const oldest = instagramMediaBufferCacheMap.get(oldestKey)!;
+      instagramMediaBufferCacheBytes -= oldest.buffer.length;
+      instagramMediaBufferCacheMap.delete(oldestKey);
+    }
+  },
+};
 
 /**
  * Mídia enviada pela plataforma que não chegou ao Drive (id "upload_…"): a imagem existe só no próprio registro
@@ -4842,7 +4871,7 @@ async function loadUploadedMediaBuffer(
     }
     if (/^https?:\/\//i.test(src)) {
       try {
-        const resp = await fetch(src, { redirect: 'follow' });
+        const resp = await fetch(src, { redirect: 'follow', signal: AbortSignal.timeout(20_000) });
         const ct = resp.headers.get('content-type') || '';
         if (resp.ok && ct.startsWith('image/')) {
           const buffer = Buffer.from(await resp.arrayBuffer());
@@ -4901,7 +4930,7 @@ async function prepareDriveMediaForInstagram(
   const candidateFetchUrls = [highResThumbUrl, directDownloadUrl];
   for (const fetchUrl of candidateFetchUrls) {
     try {
-      const resp = await fetch(fetchUrl, { redirect: 'follow' });
+      const resp = await fetch(fetchUrl, { redirect: 'follow', signal: AbortSignal.timeout(30_000) });
       const ct = resp.headers.get('content-type') || '';
       if (resp.ok && ct.startsWith('image/')) {
         const arrBuf = await resp.arrayBuffer();
@@ -4985,7 +5014,8 @@ app.get('/api/instagram/media-proxy/:rawId', async (req: Request, res: Response)
 // com Cache-Control de longa duração; o navegador deixa de depender do Drive.
 // ---------------------------------------------------------------------------
 const DRIVE_THUMB_ALLOWED_WIDTHS = [200, 400, 800, 1200, 1600];
-const DRIVE_THUMB_MAX_CACHE_BYTES = 200 * 1024 * 1024;
+// 48 MiB: o navegador cacheia 1 ano e o Postgres guarda o original otimizado; RAM do container é pequena.
+const DRIVE_THUMB_MAX_CACHE_BYTES = 48 * 1024 * 1024;
 const driveThumbCache = new Map<string, { buffer: Buffer; contentType: string; bytes: number }>();
 const driveThumbInflight = new Map<string, Promise<{ buffer: Buffer; contentType: string } | null>>();
 let driveThumbCacheBytes = 0;
@@ -5206,7 +5236,7 @@ app.get('/api/media/original/:rawId', async (req: Request, res: Response) => {
 const MEDIA_PREFETCH_TIMEZONE = 'America/Sao_Paulo';
 const MEDIA_PREFETCH_START_HOUR = 9;
 const MEDIA_PREFETCH_WIDTHS = [400, 1600];
-const MEDIA_PREFETCH_CONCURRENCY = 4;
+const MEDIA_PREFETCH_CONCURRENCY = 2;
 let mediaPrefetchLastDay = '';
 let mediaPrefetchRunning: Promise<MediaPrefetchStats> | null = null;
 
@@ -6178,6 +6208,7 @@ async function syncClientObservationsToDrive(companyIdOrFolder: string): Promise
       headers: {
         'Content-Type': 'application/json',
       },
+      signal: AbortSignal.timeout(90_000),
       body: JSON.stringify(gasPayload),
     });
 
@@ -7319,6 +7350,15 @@ async function startServer() {
 
   if (!process.env.VITEST && !process.env.ATO_TEST_MODE) {
     startMediaPrefetchScheduler();
+  }
+
+  if (!process.env.VITEST && !process.env.ATO_TEST_MODE) {
+    const runLogRetention = () =>
+      purgeOldOperationalLogs()
+        .then((n) => n > 0 && console.log(`[Retenção] operational_logs: ${n} linhas antigas removidas.`))
+        .catch((err: any) => console.warn('[Retenção] Falha ao limpar operational_logs:', err?.message));
+    setTimeout(runLogRetention, 60_000).unref();
+    setInterval(runLogRetention, 6 * 60 * 60 * 1000).unref();
   }
 
   // Erros não tratados devolvem JSON (nunca HTML de erro do proxy) e ficam registrados nos logs.

@@ -2980,3 +2980,36 @@ export async function getConsolidatedCreativeContextForCompany(
     formattedPromptContext: promptText.trim(),
   };
 }
+
+
+/**
+ * Retenção de operational_logs: a tabela só crescia (execuções do scheduler a cada 20s).
+ * Remove em lotes, preservando alertas administrativos não resolvidos.
+ */
+export async function purgeOldOperationalLogs(): Promise<number> {
+  const policies: Array<{ category: string; days: number }> = [
+    { category: 'SCHEDULER_RUN', days: 7 },
+    { category: 'TOKEN_REFRESH_RUN', days: 60 },
+    { category: 'AUDIT_LOG', days: 180 },
+  ];
+  let total = 0;
+  for (const { category, days } of policies) {
+    for (let i = 0; i < 50; i++) {
+      const res = await dbQuery(
+        `
+        DELETE FROM operational_logs
+        WHERE id IN (
+          SELECT id FROM operational_logs
+          WHERE category = $1 AND created_at < NOW() - make_interval(days => $2)
+          LIMIT 5000
+        )
+        `,
+        [category, days]
+      );
+      const n = res.rowCount || 0;
+      total += n;
+      if (n < 5000) break;
+    }
+  }
+  return total;
+}

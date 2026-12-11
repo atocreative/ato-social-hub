@@ -396,7 +396,7 @@ describe('Compatibilidade com usuários anteriores', () => {
   it('010 convive com 008 (OAuth) e 009 (senha retirada): ordem, idempotência e reversão sem efeito sobre elas', async () => {
     const versoes = async () => (await dbQuery<any>(`SELECT version FROM schema_migrations ORDER BY version`)).rows.map((r) => String(r.version));
     const ordem = await versoes();
-    expect(ordem.slice(-4)).toEqual(['008_oauth_state_and_pending_connections', '009_block_retired_default_password', '010_self_service_signup', '011_memberships_and_approval']);
+    expect(ordem.slice(-5)).toEqual(['008_oauth_state_and_pending_connections', '009_block_retired_default_password', '010_self_service_signup', '011_memberships_and_approval', '012_operational_logs_indexes']);
     await runDatabaseMigrations();
     await runDatabaseMigrations(); // reaplicar não muda nada
     expect(await versoes()).toEqual(ordem);
