@@ -8,6 +8,7 @@ import nodeCrypto from 'crypto';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import sharp from 'sharp';
+import compression from 'compression';
 import { getStoredThumbnail, saveStoredThumbnail, listStoredFileIds } from './src/db/mediaThumbnails.ts';
 import { initialMockDriveItems, initialTenants } from './src/data/mockArts.ts';
 import {
@@ -312,6 +313,9 @@ app.use((_req, res, next) => {
   res.setHeader('Referrer-Policy', 'no-referrer');
   next();
 });
+// Compressão gzip/br das respostas (JSON e estáticos): menos banda de saída e menos tempo de conexão aberta.
+// Streams de mídia (image/*, video/*) já são comprimidos e o filtro padrão os ignora.
+app.use(compression());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 
@@ -493,6 +497,20 @@ let lastSyncFromPostgresMs = 0;
 const SYNC_STATE_TTL_MS = 4000;
 let testStateOverrideActive = false;
 
+// Controle de "sujo": só regrava no PostgreSQL o que mudou desde a última leitura/gravação.
+// Antes, cada saveDatabaseToDisk() reexecutava migrações e fazia upsert de TODAS as empresas, contas e posts.
+const persistedHashes = new Map<string, string>();
+let migrationsEnsuredForPersist = false;
+function stateHash(value: unknown): string {
+  return nodeCrypto.createHash('sha1').update(JSON.stringify(value)).digest('hex');
+}
+function isUnchangedSincePersist(key: string, value: unknown): boolean {
+  return persistedHashes.get(key) === stateHash(value);
+}
+function markPersisted(key: string, value: unknown): void {
+  persistedHashes.set(key, stateHash(value));
+}
+
 export async function syncStateFromPostgres(force: boolean = false): Promise<void> {
   if (isDatabaseUnavailableSimulated()) {
     throw new DatabaseUnavailableError(
@@ -580,6 +598,12 @@ export async function syncStateFromPostgres(force: boolean = false): Promise<voi
 
   adminAlerts = alertsFromDb;
   schedulerRuns = runsFromDb as SchedulerRunSummary[];
+
+  persistedHashes.clear();
+  for (const t of tenants) markPersisted(`tenant:${t.id}`, t);
+  for (const pg of postGroups) markPersisted(`post:${pg.id}`, pg);
+  for (const [k, f] of driveFoldersMap.entries()) markPersisted(`folder:${k}`, f);
+  for (const a of adminAlerts) markPersisted(`alert:${a.id}`, a);
 }
 
 export async function persistStateToPostgres(): Promise<void> {
@@ -592,7 +616,10 @@ export async function persistStateToPostgres(): Promise<void> {
     return;
   }
 
-  await runDatabaseMigrations();
+  if (!migrationsEnsuredForPersist) {
+    await runDatabaseMigrations();
+    migrationsEnsuredForPersist = true;
+  }
 
   const { JWT_SECRET } = getEnv();
   const encKey = getTokenEncryptionKey();
@@ -605,8 +632,9 @@ export async function persistStateToPostgres(): Promise<void> {
     syncPostGroupStateToItemsAndMeta(pg);
   }
 
-  for (const folder of driveFoldersMap.values()) {
+  for (const [key, folder] of driveFoldersMap.entries()) {
     if (folder && folder.nome && folder.nome.toLowerCase() !== 'ato social midia') {
+      if (isUnchangedSincePersist(`folder:${key}`, folder)) continue;
       await upsertCompany({
         id: folder.id,
         name: folder.nome,
@@ -614,18 +642,24 @@ export async function persistStateToPostgres(): Promise<void> {
         driveFolderName: folder.nome,
         driveFolderUrl: folder.url || null,
       });
+      markPersisted(`folder:${key}`, folder);
     }
   }
 
   for (const tenant of tenants) {
+    if (isUnchangedSincePersist(`tenant:${tenant.id}`, tenant)) continue;
     await upsertInstagramAccount(tenant);
+    markPersisted(`tenant:${tenant.id}`, tenant);
   }
 
   for (const pg of postGroups) {
+    if (isUnchangedSincePersist(`post:${pg.id}`, pg)) continue;
     await upsertPostGroupToDb(pg);
+    markPersisted(`post:${pg.id}`, pg);
   }
 
   for (const alert of adminAlerts) {
+    if (isUnchangedSincePersist(`alert:${alert.id}`, alert)) continue;
     if (!alert.resolved) {
       await addAdminAlertInDb({
         type: alert.type,
@@ -637,6 +671,7 @@ export async function persistStateToPostgres(): Promise<void> {
     } else {
       await resolveAdminAlertInDb(alert.id);
     }
+    markPersisted(`alert:${alert.id}`, alert);
   }
 }
 
@@ -7227,8 +7262,24 @@ async function startServer() {
 
   const distIndexPath = path.join(__dirname, 'dist', 'index.html');
   if (process.env.NODE_ENV === 'production' && fs.existsSync(distIndexPath)) {
-    app.use(express.static(path.join(__dirname, 'dist')));
+    // Assets do Vite têm hash no nome: cache imutável de 1 ano. index.html nunca fica em cache
+    // (referencia os hashes novos a cada deploy).
+    app.use(
+      express.static(path.join(__dirname, 'dist'), {
+        index: false,
+        setHeaders: (res, filePath) => {
+          if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else if (filePath.endsWith('.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=86400');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(distIndexPath);
     });
   } else {
