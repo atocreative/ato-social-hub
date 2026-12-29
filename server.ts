@@ -22,6 +22,7 @@ import {
   convertSaoPauloToUtcIso,
   formatDateTimeBR,
 } from './src/utils/postHelpers.ts';
+import { findStaleCarouselMedia } from './src/utils/driveReconcile.ts';
 import {
   AdminAlertNotification,
   DriveImageItem,
@@ -132,6 +133,7 @@ import {
   getDatabaseTableCounts,
   getTokenEncryptionKey,
   logOperationalActionInDb,
+  unlinkPostMedia,
   hideMediaForUserInDb,
   getHiddenPostIdsForUserFromDb,
   unhideMediaForAllUsersInDb,
@@ -360,6 +362,8 @@ let postGroups: PostGroup[] = groupAndSortDriveItems(rawDriveItems);
 let postGroupsMeta: Record<string, Partial<PostGroup>> = {};
 // Ids (driveFileId) de mídias cujo arquivo não existe mais no Drive: somem das listagens.
 const unavailableMediaIds = new Set<string>();
+// Vínculos post->mídia a remover do banco (mídia saiu da pasta do Drive). Gravado em persistStateToPostgres.
+const pendingMediaUnlinks = new Map<string, { ids: Set<string>; nomes: string[]; tenantId?: string }>();
 let adminAlerts: AdminAlertNotification[] = [];
 let schedulerRuns: SchedulerRunSummary[] = [];
 const driveFoldersMap = new Map<string, { id: string; nome: string; url?: string }>();
@@ -663,6 +667,21 @@ export async function persistStateToPostgres(): Promise<void> {
     markPersisted(`post:${pg.id}`, pg);
   }
 
+  // Desvincula do banco as mídias que saíram da pasta do Drive. Só remove o vínculo (post_media);
+  // media_assets e o histórico do post ficam preservados.
+  for (const [postId, entry] of Array.from(pendingMediaUnlinks.entries())) {
+    const ids = Array.from(entry.ids);
+    await unlinkPostMedia(postId, ids);
+    pendingMediaUnlinks.delete(postId);
+    await logOperationalActionInDb({
+      action: 'DRIVE_MEDIA_UNLINKED',
+      tenantId: entry.tenantId,
+      postId,
+      message: `Mídia(s) removida(s) da pasta do Drive e desvinculada(s) do post: ${entry.nomes.join(', ')}.`,
+      payload: { driveFileIds: ids },
+    });
+  }
+
   for (const alert of adminAlerts) {
     if (isUnchangedSincePersist(`alert:${alert.id}`, alert)) continue;
     if (!alert.resolved) {
@@ -892,11 +911,15 @@ function resolveDriveImageUrl(
  *   ]
  * }
  */
-function processIncomingPayload(payload: any): {
+export function processIncomingPayload(
+  payload: any,
+  options: { reconcile?: boolean } = {}
+): {
   processedLotesCount: number;
   insertedOrUpdatedFilesCount: number;
   foldersFound: string[];
   unmatchedFolders: string[];
+  unlinkedFilesCount: number;
 } {
   let processedLotesCount = 0;
   let insertedOrUpdatedFilesCount = 0;
@@ -904,7 +927,7 @@ function processIncomingPayload(payload: any): {
   const unmatchedFoldersSet = new Set<string>();
 
   if (!payload || typeof payload !== 'object') {
-    return { processedLotesCount, insertedOrUpdatedFilesCount, foldersFound: [], unmatchedFolders: [] };
+    return { processedLotesCount, insertedOrUpdatedFilesCount, foldersFound: [], unmatchedFolders: [], unlinkedFilesCount: 0 };
   }
 
   // 1. Ingestão de lista de pastas caso venha de LISTAR_PASTAS_CLIENTES ({ pastas: [{ id, nome, url }] })
@@ -1114,6 +1137,27 @@ function processIncomingPayload(payload: any): {
     }
   }
 
+  // 4. Reconciliação por ID da pasta + ID do arquivo: mídia que saiu da pasta do Drive é desvinculada
+  // do carrossel (somente com leitura completa). O post, legenda, decisões e histórico são preservados.
+  let unlinkedFilesCount = 0;
+  if (options.reconcile) {
+    const stale = findStaleCarouselMedia(rawDriveItems, lotesArray, { complete: true });
+    for (const entry of stale) {
+      const remove = new Set(entry.driveFileIds);
+      rawDriveItems = rawDriveItems.filter((it) => !remove.has(it.driveFileId));
+      const pending = pendingMediaUnlinks.get(entry.postId) || { ids: new Set<string>(), nomes: [], tenantId: entry.tenantId };
+      entry.driveFileIds.forEach((id, i) => {
+        if (!pending.ids.has(id)) {
+          pending.ids.add(id);
+          pending.nomes.push(entry.nomes[i]);
+        }
+      });
+      pendingMediaUnlinks.set(entry.postId, pending);
+      unlinkedFilesCount += entry.driveFileIds.length;
+      console.log(`[Drive Sync] Post "${entry.postId}": ${entry.driveFileIds.length} mídia(s) saíram da pasta e foram desvinculadas (${entry.nomes.join(', ')}).`);
+    }
+  }
+
   postGroups = applyPostGroupsMeta(groupAndSortDriveItems(rawDriveItems));
   saveDatabaseToDisk();
 
@@ -1122,6 +1166,7 @@ function processIncomingPayload(payload: any): {
     insertedOrUpdatedFilesCount,
     foldersFound: Array.from(foldersFoundSet),
     unmatchedFolders: Array.from(unmatchedFoldersSet),
+    unlinkedFilesCount,
   };
 }
 
@@ -1415,6 +1460,7 @@ async function requestAppsScript(
         };
       }
 
+      let crawledFallback = false;
       // Se pastas foram retornadas mas lotes ainda não veio no payload do Apps Script, varre as pastas do Drive para preencher parsed.lotes
       if (
         (!Array.isArray(parsed.lotes) || parsed.lotes.length === 0) &&
@@ -1433,11 +1479,15 @@ async function requestAppsScript(
           }
         }
         parsed.lotes = crawledLotes;
+        crawledFallback = true;
+        parsed.lotesDeContingencia = true;
       }
 
       console.log("Lotes recebidos:", parsed.lotes);
 
-      processIncomingPayload(parsed);
+      // Só reconcilia (remove vínculos) quando o Apps Script declara a leitura COMPLETA do Drive
+      // e os lotes vieram dele (não do rastreio de contingência, que não distingue falha de pasta vazia).
+      processIncomingPayload(parsed, { reconcile: parsed.completo === true && !crawledFallback });
       return { ok: true, status: response.status, data: parsed, rawResponse };
     }
 
@@ -4113,7 +4163,9 @@ app.post('/api/posts/sync-drive', requireAuth, async (_req: AuthenticatedRequest
   // Sem isso, "Atualizar posts" recarregava a tela mas não trazia nada novo.
   let ingestedFiles = 0;
   try {
-    const ingested = processIncomingPayload(syncResult.data);
+    const ingested = processIncomingPayload(syncResult.data, {
+      reconcile: syncResult.data?.completo === true && !syncResult.data?.lotesDeContingencia,
+    });
     ingestedFiles = ingested.insertedOrUpdatedFilesCount;
     await persistStateToPostgres();
   } catch (err: any) {
@@ -4151,7 +4203,7 @@ app.post('/api/posts/upload', requireAuth, async (req: AuthenticatedRequest, res
   const scriptUrl = process.env.GOOGLE_APPS_SCRIPT_URL || '';
   const secretToken = process.env.WEBHOOK_SECRET_TOKEN || '';
 
-  const { nome, categoria, viewUrl, thumbnailUrl, folderName, mimeType, base64Data, pastaClienteId: bodyFolderId } =
+  const { nome, categoria, viewUrl, thumbnailUrl, folderName, mimeType, base64Data, pastaClienteId: bodyFolderId, loteNome: bodyLoteNome } =
     req.body;
 
   if (!nome) {
@@ -4241,9 +4293,15 @@ app.post('/api/posts/upload', requireAuth, async (req: AuthenticatedRequest, res
     driveFileId: remoteDriveFileId || `upload_${Date.now()}_${Math.floor(Math.random() * 10000)}`,
     nome: nome.trim(),
     categoria: normalizeCategoria(categoria, 1),
-    loteNome: nome.replace(/\.[^/.]+$/, ''),
-    viewUrl: finalViewUrl || remoteViewUrl,
-    thumbnailUrl: thumbnailUrl || finalViewUrl || remoteViewUrl,
+    // Carrossel enviado em várias imagens: o cliente informa o mesmo loteNome em todas, o que as agrupa
+    // num único post (a ordem vem do prefixo numérico do nome: 01_, 02_...).
+    loteNome:
+      typeof bodyLoteNome === 'string' && bodyLoteNome.trim()
+        ? bodyLoteNome.trim().slice(0, 160)
+        : nome.replace(/\.[^/.]+$/, ''),
+    // Prefere a URL pública do Drive (o Instagram precisa dela); data URL só como contingência.
+    viewUrl: remoteViewUrl || finalViewUrl,
+    thumbnailUrl: remoteViewUrl || thumbnailUrl || finalViewUrl,
     dataCriacao: new Date().toISOString(),
     status: 'APROVADO',
     isApprovedForSchedule: true,

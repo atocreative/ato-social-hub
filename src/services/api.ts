@@ -726,6 +726,7 @@ export const api = {
     viewUrl: string;
     thumbnailUrl?: string;
     folderName: string;
+    loteNome?: string;
   }): Promise<{ success: boolean; message: string; item: DriveImageItem }> => {
     return apiFetch('/api/posts/upload', {
       method: 'POST',

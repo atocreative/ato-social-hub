@@ -150,7 +150,11 @@ function sincronizarTudo_() {
     construirLotesDaPasta_(pasta).forEach((lote) => lotes.push(lote));
   });
 
-  return { sucesso: true, status: 'OK', pastas: pastas, lotes: lotes, totalLotes: lotes.length };
+  // "completo: true" só é enviado quando TODAS as pastas foram lidas sem erro (qualquer exceção cai no catch do
+  // doPost e devolve sucesso:false, sem este campo). O Social Hub só desvincula mídias que saíram do Drive
+  // quando recebe esta marca; sem ela, apenas adiciona/atualiza e nunca remove.
+  const totalArquivos = lotes.reduce((acc, l) => acc + l.arquivos.length, 0);
+  return { sucesso: true, status: 'OK', completo: true, pastas: pastas, lotes: lotes, totalLotes: lotes.length, totalArquivos: totalArquivos };
 }
 
 function construirLotesDaPasta_(pasta) {

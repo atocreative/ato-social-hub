@@ -2184,6 +2184,19 @@ export async function recordTokenRefreshRunInDb(summary: {
   );
 }
 
+/**
+ * Desvincula mídias de um post (remove apenas post_media). media_assets e o histórico do post
+ * permanecem; se o arquivo voltar à pasta do Drive, o vínculo é recriado pelo upsert normal.
+ */
+export async function unlinkPostMedia(postId: string, driveFileIds: string[]): Promise<number> {
+  if (!postId || driveFileIds.length === 0) return 0;
+  const res = await dbQuery(
+    'DELETE FROM post_media WHERE post_id = $1 AND drive_file_id = ANY($2::varchar[])',
+    [postId, driveFileIds]
+  );
+  return res.rowCount ?? 0;
+}
+
 export async function logOperationalActionInDb(params: {
   action: string;
   tenantId?: string | null;
